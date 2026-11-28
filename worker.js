@@ -53,6 +53,22 @@ async function mkSess(db, u, days = 30) {
   await db.prepare("DELETE FROM sess WHERE exp<?").bind(Date.now()).run();
   return t;
 }
+// Auto email (optional): set MAIL_FROM + RESEND_API_KEY (or BREVO_API_KEY). Without them the admin sends the code by hand.
+const mailOn = env => !!(env.MAIL_FROM && (env.RESEND_API_KEY || env.BREVO_API_KEY));
+async function sendMail(env, to, subject, text) {
+  try {
+    if (env.RESEND_API_KEY) {
+      const r = await fetch("https://api.resend.com/emails", { method: "POST", headers: { authorization: "Bearer " + env.RESEND_API_KEY, "content-type": "application/json" }, body: JSON.stringify({ from: env.MAIL_FROM, to: [to], subject, text }) });
+      return r.ok;
+    }
+    if (env.BREVO_API_KEY) {
+      const m = String(env.MAIL_FROM).match(/^(.*)<(.+)>$/), sender = m ? { name: m[1].trim() || "Support", email: m[2].trim() } : { name: "Support", email: String(env.MAIL_FROM).trim() };
+      const r = await fetch("https://api.brevo.com/v3/smtp/email", { method: "POST", headers: { "api-key": env.BREVO_API_KEY, "content-type": "application/json" }, body: JSON.stringify({ sender, to: [{ email: to }], subject, textContent: text }) });
+      return r.ok;
+    }
+  } catch (e) { }
+  return false;
+}
 async function setPw(db, id, pw) {
   const salt = rnd(8);
   await db.prepare("UPDATE users SET pw=?,salt=? WHERE id=?").bind(await hash(pw, salt), salt, id).run();
@@ -112,15 +128,18 @@ async function api(req, env) {
     if (u.banned) return J({ e: "Account blocked" }, 403);
     return J({ t: await mkSess(db, u.id) });
   }
-  if (a === "fpr") { // forgot password: put a request in front of the admin
-    const em = String(b.email || "").trim().toLowerCase();
-    const x = await db.prepare("SELECT id FROM users WHERE email=?").bind(em).first();
-    if (x) {
+  if (a === "fpr") { // forgot password: email the code automatically if mail is set up, else the admin sends it
+    const em = String(b.email || "").trim().toLowerCase(), auto = mailOn(env);
+    const x = await db.prepare("SELECT id,banned FROM users WHERE email=?").bind(em).first();
+    if (x && !x.banned) {
       const old = await db.prepare("SELECT req FROM rst WHERE u=?").bind(x.id).first();
-      if (!old || now - old.req > 6e4)
-        await db.prepare("INSERT INTO rst(u,req,code,exp,tries) VALUES(?,?,NULL,0,0) ON CONFLICT(u) DO UPDATE SET req=excluded.req,code=NULL,exp=0,tries=0").bind(x.id, now).run();
+      if (!old || now - old.req > 6e4) {
+        const code = auto ? String(100000 + crypto.getRandomValues(new Uint32Array(1))[0] % 900000) : null;
+        await db.prepare("INSERT INTO rst(u,req,code,exp,tries) VALUES(?,?,?,?,0) ON CONFLICT(u) DO UPDATE SET req=excluded.req,code=excluded.code,exp=excluded.exp,tries=0").bind(x.id, now, code, code ? now + 18e5 : 0).run();
+        if (code) await sendMail(env, em, (c.name || "App") + " password reset code", "Your password reset code is " + code + "\n\nIt is valid for 30 minutes. If you did not ask for it, ignore this email.");
+      }
     }
-    return J({ msg: "Request sent. Ask the admin for your 6-digit code, then choose \"I already have a code\"." });
+    return J({ msg: auto ? "If this email is registered, a 6-digit code was sent. Check your inbox and spam folder." : "Request sent. Ask the admin for your 6-digit code, then choose \"I already have a code\"." });
   }
   if (a === "fpc") { // forgot password: use the code the admin gave
     const em = String(b.email || "").trim().toLowerCase(), code = String(b.code || "").trim(), pw = String(b.pass || "");
@@ -460,7 +479,7 @@ async function act(a,d,el){try{const j=await api(a,d);if(j.e){toast(j.e);return}
  await load()}catch(e){}}
 function authCard(){const em='<input name="email" type="email" placeholder="Email">',m=mode;let x='<div class="c fade-in" data-f>';
  if(m=="reg")x+='<b>Create account</b><input name="name" placeholder="Your name">'+em+'<input name="pass" type="password" placeholder="Password (6+ characters)"><button class="b" data-a="reg">Register</button><button class="b l" data-a="mode" data-m="login">Have an account? Login</button>';
- else if(m=="forgot")x+='<b>Forgot password</b><p class="m">Enter your email. The admin will send you a 6-digit code.</p>'+em+'<button class="b" data-a="fpr">Request reset code</button><button class="b l" data-a="mode" data-m="reset">I already have a code</button><button class="b l" data-a="mode" data-m="login">Back to login</button>';
+ else if(m=="forgot")x+='<b>Forgot password</b><p class="m">Enter your email. You will get a 6-digit code (by email, or from the admin).</p>'+em+'<button class="b" data-a="fpr">Request reset code</button><button class="b l" data-a="mode" data-m="reset">I already have a code</button><button class="b l" data-a="mode" data-m="login">Back to login</button>';
  else if(m=="reset")x+='<b>Reset password</b>'+em+'<input name="code" inputmode="numeric" placeholder="6-digit code from admin"><input name="pass" type="password" placeholder="New password (6+ characters)"><button class="b" data-a="fpc">Set new password</button><button class="b l" data-a="mode" data-m="login">Back to login</button>';
  else x+='<b>Login</b>'+em+'<input name="pass" type="password" placeholder="Password"><button class="b" data-a="login">Login</button><button class="b l" data-a="mode" data-m="forgot">Forgot password?</button><button class="b l" data-a="mode" data-m="reg">New here? Register</button>';
  return x+'</div>'}

@@ -1,9 +1,10 @@
 {
-  "name": "usa",
+  "name": "earn-app",
   "main": "worker.js",
   "compatibility_date": "2025-01-01",
   "vars": {
-    "ADMIN_EMAIL": "apnar@email.com"
+    "ADMIN_EMAIL": "apnar@email.com",
+    "MAIL_FROM": "EarnBD <noreply@yourdomain.com>"
   },
   "d1_databases": [
     {
