@@ -1,13 +1,15 @@
 // =====================================================================
 // EARNING APP + PWA + 21-DAY CHECK-IN + LUCKY SPIN
+// Guest mode: everyone can use the app without login. Login/Register is needed only to WITHDRAW.
+// Forgot password: user requests -> admin creates a 6-digit code (Admin panel) -> user sets a new password.
 // Single-file Cloudflare Worker (frontend + backend) + D1 database
 // Binding: D1 "DB" | Variable: ADMIN_EMAIL
 // =====================================================================
 const DEF = { name: "EarnBD", cur: "৳", farm_h: 6, farm_r: 0.5,
   ci: "0.2,0.3,0.4,0.5,0.6,0.8,1,1.2,1.5,1.8,2,2.5,3,3.5,4,4.5,5,6,7,8,10",
   ref: 5, secs: 20, minw: 100, wd: 1, notice: "",
-  spin: "0.1,0.2,0.5,1,2,5,10,0" };
-const NUM = ["farm_h", "farm_r", "ref", "secs", "minw", "wd"];
+  spin: "0.1,0.2,0.5,1,2,5,10,0", guest: 1, wm: "bkash,nagad,paypal" };
+const NUM = ["farm_h", "farm_r", "ref", "secs", "minw", "wd", "guest"];
 const J = (d, s = 200) => new Response(JSON.stringify(d), { status: s, headers: { "content-type": "application/json", "cache-control": "no-store" } });
 const r2 = n => Math.round(n * 100) / 100;
 const hex = b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, "0")).join("");
@@ -36,6 +38,7 @@ async function init(db) {
     "CREATE INDEX IF NOT EXISTS hu ON hist(u,id)",
     "CREATE TABLE IF NOT EXISTS wd(id INTEGER PRIMARY KEY AUTOINCREMENT,u INTEGER,m TEXT,a TEXT,amt REAL,st TEXT DEFAULT 'p',ts INTEGER)",
     "CREATE TABLE IF NOT EXISTS spin(u INTEGER PRIMARY KEY,d INTEGER DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS rst(u INTEGER PRIMARY KEY,req INTEGER,code TEXT,exp INTEGER DEFAULT 0,tries INTEGER DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS cfg(k TEXT PRIMARY KEY,v TEXT)"].map(s => db.prepare(s)));
   READY = true;
 }
@@ -44,11 +47,24 @@ async function getCfg(db) {
   (await db.prepare("SELECT k,v FROM cfg").all()).results.forEach(r => { if (r.k in DEF) o[r.k] = NUM.includes(r.k) ? Number(r.v) : r.v });
   return o;
 }
-async function mkSess(db, u) {
+async function mkSess(db, u, days = 30) {
   const t = rnd(24);
-  await db.prepare("INSERT INTO sess(t,u,exp) VALUES(?,?,?)").bind(t, u, Date.now() + 30 * 864e5).run();
+  await db.prepare("INSERT INTO sess(t,u,exp) VALUES(?,?,?)").bind(t, u, Date.now() + days * 864e5).run();
   await db.prepare("DELETE FROM sess WHERE exp<?").bind(Date.now()).run();
   return t;
+}
+async function setPw(db, id, pw) {
+  const salt = rnd(8);
+  await db.prepare("UPDATE users SET pw=?,salt=? WHERE id=?").bind(await hash(pw, salt), salt, id).run();
+  await db.prepare("DELETE FROM sess WHERE u=?").bind(id).run();
+  await db.prepare("DELETE FROM rst WHERE u=?").bind(id).run();
+}
+// Referral bonus: paid once, only when the invited user is REGISTERED and has finished a harvest
+async function maybeRef(db, u, c) {
+  if (!u.refby || u.refok || !u.email) return;
+  if (!await db.prepare("SELECT 1 x FROM hist WHERE u=? AND k='farm' LIMIT 1").bind(u.id).first()) return;
+  if (await ch(db.prepare("UPDATE users SET refok=1 WHERE id=? AND refok=0").bind(u.id)))
+    await db.batch(credit(db, u.refby, c.ref, "ref"));
 }
 
 // ---------------------------------------------------------------- API
@@ -57,17 +73,37 @@ async function api(req, env) {
   let b; try { b = await req.json() } catch (e) { return J({ e: "Bad request" }, 400) }
   const a = String(b.a || ""), now = Date.now(), c = await getCfg(db);
 
+  const tok = (req.headers.get("authorization") || "").slice(7);
+  const s = tok ? await db.prepare("SELECT u FROM sess WHERE t=? AND exp>?").bind(tok, now).first() : null;
+  const refOf = async code => code ? await db.prepare("SELECT id FROM users WHERE code=?").bind(String(code).slice(0, 12)).first() : null;
+
+  if (a === "guest") {
+    if (!c.guest) return J({ e: "Guest mode is off. Please register or login." }, 403);
+    const code = rnd(4), rf = await refOf(b.ref);
+    try { await db.prepare("INSERT INTO users(name,code,refby,created) VALUES(?,?,?,?)").bind("Guest", code, rf ? rf.id : 0, now).run() }
+    catch (e) { return J({ e: "Please try again" }, 500) }
+    const g = await db.prepare("SELECT id FROM users WHERE code=?").bind(code).first();
+    return J({ t: await mkSess(db, g.id, 365) });
+  }
   if (a === "reg") {
     const em = String(b.email || "").trim().toLowerCase(), nm = String(b.name || "").trim().slice(0, 30), pw = String(b.pass || "");
     if (!EM.test(em) || em.length > 100) return J({ e: "Invalid email" }, 400);
     if (!nm) return J({ e: "Enter your name" }, 400);
     if (pw.length < 6 || pw.length > 100) return J({ e: "Password must be 6+ characters" }, 400);
-    const salt = rnd(8), code = rnd(4);
-    const rf = b.ref ? await db.prepare("SELECT id FROM users WHERE code=?").bind(String(b.ref).slice(0, 12)).first() : null;
-    try { await db.prepare("INSERT INTO users(email,name,pw,salt,code,refby,created) VALUES(?,?,?,?,?,?,?)").bind(em, nm, await hash(pw, salt), salt, code, rf ? rf.id : 0, now).run() }
+    const salt = rnd(8), ph = await hash(pw, salt);
+    const cur = s ? await db.prepare("SELECT id,email,banned,refby,refok FROM users WHERE id=?").bind(s.u).first() : null;
+    if (cur && !cur.email) { // a guest registers: balance and progress are kept
+      if (cur.banned) return J({ e: "Account blocked" }, 403);
+      try { await db.prepare("UPDATE users SET email=?,name=?,pw=?,salt=? WHERE id=? AND email IS NULL").bind(em, nm, ph, salt, cur.id).run() }
+      catch (e) { return J({ e: "Email already registered" }, 400) }
+      await maybeRef(db, { ...cur, email: em }, c);
+      return J({ t: tok, msg: "Account created ✓" });
+    }
+    const code = rnd(4), rf = await refOf(b.ref);
+    try { await db.prepare("INSERT INTO users(email,name,pw,salt,code,refby,created) VALUES(?,?,?,?,?,?,?)").bind(em, nm, ph, salt, code, rf ? rf.id : 0, now).run() }
     catch (e) { return J({ e: "Email already registered" }, 400) }
-    const u = await db.prepare("SELECT id FROM users WHERE email=?").bind(em).first();
-    return J({ t: await mkSess(db, u.id) });
+    const nu = await db.prepare("SELECT id FROM users WHERE email=?").bind(em).first();
+    return J({ t: await mkSess(db, nu.id), msg: "Welcome!" });
   }
   if (a === "login") {
     const em = String(b.email || "").trim().toLowerCase();
@@ -76,13 +112,41 @@ async function api(req, env) {
     if (u.banned) return J({ e: "Account blocked" }, 403);
     return J({ t: await mkSess(db, u.id) });
   }
-
-  const s = await db.prepare("SELECT u FROM sess WHERE t=? AND exp>?").bind((req.headers.get("authorization") || "").slice(7), now).first();
+  if (a === "fpr") { // forgot password: put a request in front of the admin
+    const em = String(b.email || "").trim().toLowerCase();
+    const x = await db.prepare("SELECT id FROM users WHERE email=?").bind(em).first();
+    if (x) {
+      const old = await db.prepare("SELECT req FROM rst WHERE u=?").bind(x.id).first();
+      if (!old || now - old.req > 6e4)
+        await db.prepare("INSERT INTO rst(u,req,code,exp,tries) VALUES(?,?,NULL,0,0) ON CONFLICT(u) DO UPDATE SET req=excluded.req,code=NULL,exp=0,tries=0").bind(x.id, now).run();
+    }
+    return J({ msg: "Request sent. Ask the admin for your 6-digit code, then choose \"I already have a code\"." });
+  }
+  if (a === "fpc") { // forgot password: use the code the admin gave
+    const em = String(b.email || "").trim().toLowerCase(), code = String(b.code || "").trim(), pw = String(b.pass || "");
+    if (pw.length < 6 || pw.length > 100) return J({ e: "Password must be 6+ characters" }, 400);
+    const x = await db.prepare("SELECT id,banned FROM users WHERE email=?").bind(em).first();
+    const r = x ? await db.prepare("SELECT code,exp,tries FROM rst WHERE u=?").bind(x.id).first() : null;
+    if (!r || !r.code || r.exp < now || r.tries >= 5) return J({ e: "Invalid or expired code" }, 400);
+    if (r.code !== code) { await db.prepare("UPDATE rst SET tries=tries+1 WHERE u=?").bind(x.id).run(); return J({ e: "Invalid or expired code" }, 400) }
+    if (x.banned) return J({ e: "Account blocked" }, 403);
+    await setPw(db, x.id, pw);
+    return J({ t: await mkSess(db, x.id), msg: "Password changed ✓" });
+  }
   if (!s) return J({ e: "auth" }, 401);
   const u = await db.prepare("SELECT * FROM users WHERE id=?").bind(s.u).first();
   if (!u || u.banned) return J({ e: "Account blocked" }, 403);
   const adm = !!env.ADMIN_EMAIL && u.email === env.ADMIN_EMAIL.trim().toLowerCase();
   if (a.startsWith("ad") && !adm) return J({ e: "No access" }, 403);
+
+  if (a === "cpw") {
+    const pw = String(b.pass || "");
+    if (!u.email) return J({ e: "Register first" }, 400);
+    if (pw.length < 6 || pw.length > 100) return J({ e: "Password must be 6+ characters" }, 400);
+    if (u.pw !== await hash(String(b.old || ""), u.salt)) return J({ e: "Current password is wrong" }, 400);
+    await setPw(db, u.id, pw);
+    return J({ t: await mkSess(db, u.id), msg: "Password changed ✓" });
+  }
 
   if (a === "me") {
     const f = await db.prepare("SELECT s FROM farm WHERE u=?").bind(u.id).first();
@@ -102,8 +166,7 @@ async function api(req, env) {
   if (a === "fh") {
     if (!await ch(db.prepare("UPDATE farm SET s=0 WHERE u=? AND s>0 AND s<=?").bind(u.id, now - c.farm_h * 36e5))) return J({ e: "Not ready yet" }, 400);
     await db.batch(credit(db, u.id, c.farm_r, "farm"));
-    if (u.refby && !u.refok && await ch(db.prepare("UPDATE users SET refok=1 WHERE id=? AND refok=0").bind(u.id)))
-      await db.batch(credit(db, u.refby, c.ref, "ref"));
+    await maybeRef(db, u, c);
     return J({ msg: "Harvested +" + c.cur + c.farm_r });
   }
   if (a === "ci") {
@@ -153,9 +216,10 @@ async function api(req, env) {
     return J({ msg: "Task done +" + c.cur + t.rw });
   }
   if (a === "wr") {
+    if (!u.email) return J({ e: "Please register or login to withdraw", need: 1 }, 400);
     const m = String(b.m), ac = String(b.ac || "").trim(), amt = r2(Number(b.amt));
     if (!c.wd) return J({ e: "Withdraw is closed right now" }, 400);
-    if (!["bkash", "nagad", "paypal"].includes(m)) return J({ e: "Choose a method" }, 400);
+    if (!c.wm.split(",").map(x => x.trim()).includes(m) || !["bkash", "nagad", "paypal"].includes(m)) return J({ e: "Choose a method" }, 400);
     if (m === "paypal" ? !EM.test(ac) : !/^01[3-9][0-9]{8}$/.test(ac)) return J({ e: m === "paypal" ? "Enter your PayPal email" : "Enter a valid 11-digit number" }, 400);
     if (!(amt >= c.minw)) return J({ e: "Minimum withdraw is " + c.cur + c.minw }, 400);
     if ((await db.prepare("SELECT COUNT(*) n FROM wd WHERE u=? AND st='p'").bind(u.id).first()).n >= 1) return J({ e: "You already have a pending request" }, 400);
@@ -167,12 +231,44 @@ async function api(req, env) {
 
   // ------------------------------------------------------------ admin
   if (a === "ad") {
-    const q = "%" + String(b.q || "").trim().toLowerCase() + "%";
-    const st = await db.prepare("SELECT COUNT(*) n,COALESCE(SUM(bal),0) b FROM users").first();
+    const rawq = String(b.q || "").trim(), q = "%" + rawq.toLowerCase() + "%";
+    const st = await db.prepare("SELECT COUNT(*) n,COALESCE(SUM(email IS NULL),0) g,COALESCE(SUM(bal),0) b FROM users").first();
     const w = (await db.prepare("SELECT w.id,w.m,w.a,w.amt,u.email FROM wd w JOIN users u ON u.id=w.u WHERE w.st='p' ORDER BY w.id LIMIT 50").all()).results;
+    const wh = (await db.prepare("SELECT w.id,w.m,w.a,w.amt,w.st,u.email FROM wd w JOIN users u ON u.id=w.u WHERE w.st<>'p' ORDER BY w.id DESC LIMIT 30").all()).results;
+    const rq = (await db.prepare("SELECT r.u id,u.email,r.req,(r.code IS NOT NULL AND r.exp>?) hc FROM rst r JOIN users u ON u.id=r.u ORDER BY r.req DESC LIMIT 30").bind(now).all()).results;
     const t = (await db.prepare("SELECT id,title,url,rw FROM tasks WHERE on1=1 ORDER BY id DESC").all()).results;
-    const us = b.q ? (await db.prepare("SELECT id,email,name,bal,banned FROM users WHERE email LIKE ? OR name LIKE ? LIMIT 10").bind(q, q).all()).results : [];
-    return J({ st, w, t, us });
+    const us = rawq ? (await db.prepare("SELECT id,email,name,bal,banned FROM users WHERE email LIKE ? OR name LIKE ? OR CAST(id AS TEXT)=? LIMIT 10").bind(q, q, rawq).all()).results : [];
+    return J({ st, w, wh, rq, t, us });
+  }
+  if (a === "adu") {
+    const id = Number(b.id);
+    const z = await db.prepare("SELECT id,email,name,bal,banned,streak,lci,refby,refok,created FROM users WHERE id=?").bind(id).first();
+    if (!z) return J({ e: "User not found" }, 400);
+    const h = (await db.prepare("SELECT k,amt,ts FROM hist WHERE u=? ORDER BY id DESC LIMIT 25").bind(id).all()).results;
+    const w = (await db.prepare("SELECT m,a,amt,st FROM wd WHERE u=? ORDER BY id DESC LIMIT 15").bind(id).all()).results;
+    const tc = (await db.prepare("SELECT COUNT(*) n FROM tdone WHERE u=? AND d=1").bind(id).first()).n;
+    const rc = (await db.prepare("SELECT COUNT(*) n FROM users WHERE refby=?").bind(id).first()).n;
+    return J({ d: { z, h, w, tc, rc } });
+  }
+  if (a === "adrc") { // create a one-time reset code for a user (valid 24h)
+    const id = Number(b.id), x = await db.prepare("SELECT email FROM users WHERE id=?").bind(id).first();
+    if (!x || !x.email) return J({ e: "User not found" }, 400);
+    const code = String(100000 + crypto.getRandomValues(new Uint32Array(1))[0] % 900000);
+    await db.prepare("INSERT INTO rst(u,req,code,exp,tries) VALUES(?,?,?,?,0) ON CONFLICT(u) DO UPDATE SET code=excluded.code,exp=excluded.exp,tries=0").bind(id, now, code, now + 864e5).run();
+    return J({ code, email: x.email, msg: "Code created" });
+  }
+  if (a === "adpw") {
+    const id = Number(b.id), pw = String(b.pass || "").trim(), x = await db.prepare("SELECT email FROM users WHERE id=?").bind(id).first();
+    if (!x || !x.email) return J({ e: "User not found" }, 400);
+    if (pw.length < 6 || pw.length > 100) return J({ e: "Password must be 6+ characters" }, 400);
+    await setPw(db, id, pw);
+    return J({ msg: "Password changed" });
+  }
+  if (a === "adte") {
+    const rw = r2(Number(b.rw)), t = String(b.title || "").trim().slice(0, 80), url = String(b.url || "").trim();
+    if (!t || !/^https?:\/\//.test(url) || !(rw > 0)) return J({ e: "Title, a full link (https://) and reward are needed" }, 400);
+    await db.prepare("UPDATE tasks SET title=?,url=?,rw=? WHERE id=?").bind(t, url, rw, Number(b.id)).run();
+    return J({ msg: "Task saved" });
   }
   if (a === "adw") {
     const id = Number(b.id), w = await db.prepare("SELECT u,amt FROM wd WHERE id=? AND st='p'").bind(id).first();
@@ -185,7 +281,7 @@ async function api(req, env) {
     const amt = r2(Number(b.amt)); if (!amt) return J({ e: "Enter an amount" }, 400);
     await db.batch(credit(db, Number(b.id), amt, "admin")); return J({ msg: "Balance adjusted" });
   }
-  if (a === "adb") { await db.prepare("UPDATE users SET banned=? WHERE id=? AND email<>?").bind(b.on ? 1 : 0, Number(b.id), u.email).run(); return J({ msg: "Done" }) }
+  if (a === "adb") { await db.prepare("UPDATE users SET banned=? WHERE id=? AND (email IS NULL OR email<>?)").bind(b.on ? 1 : 0, Number(b.id), u.email).run(); return J({ msg: "Done" }) }
   if (a === "adt") {
     const rw = r2(Number(b.rw)), t = String(b.title || "").trim().slice(0, 80), url = String(b.url || "").trim();
     if (!t || !/^https?:\/\//.test(url) || !(rw > 0)) return J({ e: "Title, a full link (https://) and reward are needed" }, 400);
@@ -197,6 +293,7 @@ async function api(req, env) {
       if (b[k] === undefined) continue;
       let v = String(b[k]).slice(0, 400);
       if (NUM.includes(k)) { v = Number(v); if (!isFinite(v) || v < 0) return J({ e: "Invalid " + k }, 400) }
+      if (k === "wm") { v = v.split(",").map(x => x.trim().toLowerCase()).filter(x => ["bkash", "nagad", "paypal"].includes(x)).join(","); if (!v) return J({ e: "Choose at least one withdraw method" }, 400) }
       await db.prepare("INSERT INTO cfg(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(k, String(v)).run();
     }
     return J({ msg: "Settings saved" });
@@ -205,16 +302,16 @@ async function api(req, env) {
 }
 
 // ---------------------------------------------------------------- PWA assets
-const SW = `const CACHE='spc-v1';
+const SW = `const CACHE='spc-v2';
 self.addEventListener('install',e=>{e.waitUntil(caches.open(CACHE).then(c=>c.addAll(['/','/icon.svg','/manifest.json'])));self.skipWaiting()});
 self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x!==CACHE).map(x=>caches.delete(x)))));self.clients.claim()});
 self.addEventListener('fetch',e=>{
   const u=new URL(e.request.url);
   if(u.pathname==='/api'||e.request.method!=='GET')return;
-  e.respondWith(caches.match(e.request).then(r=>r||fetch(e.request).then(res=>{
+  e.respondWith(fetch(e.request).then(res=>{
     if(res.ok){const c=res.clone();caches.open(CACHE).then(k=>k.put(e.request,c))}
     return res
-  }).catch(()=>caches.match('/'))))
+  }).catch(()=>caches.match(e.request).then(r=>r||caches.match('/'))))
 });`;
 
 const MANIFEST = JSON.stringify({
@@ -338,7 +435,7 @@ input,select{width:100%;padding:12px;margin:5px 0;border-radius:12px;border:1px 
 <script>
 const $=id=>document.getElementById(id);
 const esc=s=>String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-let TK=localStorage.getItem("t"),S=null,tab="h",wsub="w",off=0,AD=null,AQ="",mode="login",DI=null,wheelRot=0;
+let TK=localStorage.getItem("t"),S=null,tab="h",wsub="w",off=0,AD=null,AQ="",mode="login",AU=null,LC=null,DI=null,wheelRot=0;
 const money=n=>S.c.cur+(+n).toFixed(2);
 const fmt=ms=>{const s=Math.max(0,Math.floor(ms/1e3));return Math.floor(s/3600)+"h "+Math.floor(s%3600/60)+"m "+s%60+"s"};
 const sv=(p,w)=>'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="'+(w||2)+'" stroke-linecap="round" stroke-linejoin="round">'+p+'</svg>';
@@ -352,18 +449,28 @@ function confetti(el){if(!el)return;const r=el.getBoundingClientRect(),cl=["#4F8
   const an=Math.random()*6.28,v=70+Math.random()*140,dx=Math.cos(an)*v,dy=Math.sin(an)*v-90;
   c.animate([{transform:"translate(0,0) rotate(0)",opacity:1},{transform:"translate("+dx+"px,"+(dy+200)+"px) rotate("+Math.random()*720+"deg)",opacity:0}],{duration:1000+Math.random()*400,easing:"cubic-bezier(.2,.7,.3,1)"}).onfinish=()=>c.remove()}}
 async function api(a,d){const r=await fetch("/api",{method:"POST",headers:{authorization:"Bearer "+(TK||"")},body:JSON.stringify(Object.assign({a:a},d||{}))});const j=await r.json();
- if(r.status===401&&a!=="login"&&a!=="reg"){TK=null;localStorage.removeItem("t");S=null;render();throw 0}return j}
+ if(r.status===401&&["login","reg","guest","fpr","fpc"].indexOf(a)<0){TK=null;localStorage.removeItem("t");S=null;setTimeout(boot,0);throw 0}return j}
 async function load(){S=await api("me");off=S.now-Date.now();if(S.adm&&tab=="a")await adload();render()}
 async function adload(q){if(q!==undefined)AQ=q;AD=await api("ad",{q:AQ})}
-async function act(a,d,el){try{const j=await api(a,d);if(j.e){toast(j.e);return}if(j.t){TK=j.t;localStorage.setItem("t",TK)}if(j.msg){toast(j.msg);if(["fh","ci","tc"].indexOf(a)>-1)confetti(el)}await load()}catch(e){}}
-function auth(){const rg=mode=="reg";return '<div class="fade-in" style="text-align:center;padding:40px 0 18px"><div class="spider-logo" style="margin:0 auto 12px">'+SPD+'</div><div class="brand-name" style="font-size:26px">EARN</div><div class="m" style="margin-top:6px">Farm. Complete tasks. Get paid.</div></div><div class="c fade-in" data-f><b>'+(rg?'Create account':'Login')+'</b>'+(rg?'<input name="name" placeholder="Your name">':'')+'<input name="email" type="email" placeholder="Email"><input name="pass" type="password" placeholder="Password">'+
- '<button class="b" data-a="'+(rg?'reg':'login')+'">'+(rg?'Register':'Login')+'</button><button class="b l" data-a="mode" data-m="'+(rg?'login':'reg')+'">'+(rg?'Have an account? Login':'New here? Register')+'</button></div>'}
+async function act(a,d,el){try{const j=await api(a,d);if(j.e){toast(j.e);return}
+ if(j.t){TK=j.t;localStorage.setItem("t",TK);localStorage.setItem("rg","1");mode="login"}
+ if(j.code)LC={e:j.email,c:j.code};
+ if(j.msg){toast(j.msg);if(["fh","ci","tc"].indexOf(a)>-1)confetti(el)}
+ if(a=="fpr"){mode="reset";render();return}
+ await load()}catch(e){}}
+function authCard(){const em='<input name="email" type="email" placeholder="Email">',m=mode;let x='<div class="c fade-in" data-f>';
+ if(m=="reg")x+='<b>Create account</b><input name="name" placeholder="Your name">'+em+'<input name="pass" type="password" placeholder="Password (6+ characters)"><button class="b" data-a="reg">Register</button><button class="b l" data-a="mode" data-m="login">Have an account? Login</button>';
+ else if(m=="forgot")x+='<b>Forgot password</b><p class="m">Enter your email. The admin will send you a 6-digit code.</p>'+em+'<button class="b" data-a="fpr">Request reset code</button><button class="b l" data-a="mode" data-m="reset">I already have a code</button><button class="b l" data-a="mode" data-m="login">Back to login</button>';
+ else if(m=="reset")x+='<b>Reset password</b>'+em+'<input name="code" inputmode="numeric" placeholder="6-digit code from admin"><input name="pass" type="password" placeholder="New password (6+ characters)"><button class="b" data-a="fpc">Set new password</button><button class="b l" data-a="mode" data-m="login">Back to login</button>';
+ else x+='<b>Login</b>'+em+'<input name="pass" type="password" placeholder="Password"><button class="b" data-a="login">Login</button><button class="b l" data-a="mode" data-m="forgot">Forgot password?</button><button class="b l" data-a="mode" data-m="reg">New here? Register</button>';
+ return x+'</div>'}
+function auth(){return '<div class="fade-in" style="text-align:center;padding:40px 0 18px"><div class="spider-logo" style="margin:0 auto 12px">'+SPD+'</div><div class="brand-name" style="font-size:26px">EARN</div><div class="m" style="margin-top:6px">Farm. Complete tasks. Get paid.</div></div>'+authCard()}
 function head(){const u=S.u;return '<header class="fade-in"><div class="brand"><div class="spider-logo">'+SPD+'</div><div><div class="brand-name">'+esc(S.c.name.toUpperCase())+'</div><div class="brand-sub">Task Earn</div></div></div><div class="profile" data-a="tab" data-t="p"><div class="avatar">'+esc((u.name||"?").charAt(0).toUpperCase())+'</div><span>'+esc(u.name.split(" ")[0])+'</span></div></header>'}
 function ci(){const u=S.u,arr=S.c.ci.split(",").map(Number),L=arr.length,cnt=u.ci?((u.n-1)%L)+1:u.n%L;return{arr:arr,cnt:cnt,done:u.ci}}
 function home(){const u=S.u,c=S.c,tot=c.farm_h*36e5,l=S.fs?S.fs+tot-(Date.now()+off):0,go=S.fs&&l>0,ready=S.fs&&l<=0,k=ci(),pct=!S.fs?0:ready?100:Math.min(100,(tot-l)/tot*100);
  const fb=!S.fs?'<button class="start" data-a="fs">Start</button>':go?'<button class="start" disabled>Growing</button>':'<button class="start gold" data-a="fh">Harvest</button>';
  const done=S.tk.filter(t=>t.d).length;
- return (c.notice?'<div class="c" style="border-color:rgba(251,191,36,.4);text-align:center">📢 '+esc(c.notice)+'</div>':'')+
+ return (u.email?'':'<div class="c" data-a="tab" data-t="w" style="cursor:pointer;border-color:rgba(79,130,255,.4)"><b>👤 You are using the app as Guest</b><p class="m" style="margin-top:4px">Register (free) to withdraw your balance. Tap here.</p></div>')+(c.notice?'<div class="c" style="border-color:rgba(251,191,36,.4);text-align:center">📢 '+esc(c.notice)+'</div>':'')+
  '<section class="hero fade-in"><div class="hero-copy"><h1>'+esc(c.name)+'</h1><h2>Task Earning App</h2><p>Farm • Complete Tasks • Get Paid</p><button class="cta" data-a="tab" data-t="t">Start Earning →</button></div><div class="hero-art"><div class="web"></div><div class="spider-art">'+sv('<circle cx="12" cy="12" r="2.8"/><path d="M12 9.2V4M9.2 10L5 7M14.8 10L19 7M9.5 12H4M14.5 12H20M9.2 14L5 17M14.8 14L19 17M12 14.8V20" stroke-width="1.6"/>')+'</div></div></section>'+
  '<section class="stats fade-in"><div class="stat"><div class="stat-val blue">'+done+'</div><div class="stat-lbl">Tasks Done</div></div><div class="stat"><div class="stat-val">'+u.n+' d</div><div class="stat-lbl">Streak</div></div><div class="stat"><div class="stat-val green">'+S.rc.k+'</div><div class="stat-lbl">Invited</div></div></section>'+
  '<section class="balance fade-in"><div class="bal-top"><small>Your Balance</small></div><div class="amount">'+money(u.bal)+'</div><div class="usd">Minimum withdraw '+money(c.minw)+' · bKash · Nagad · PayPal</div><div class="bal-actions"><button class="primary" data-a="tab" data-t="w">Withdraw</button><button data-a="tab" data-t="r">Invite & Earn</button></div></section>'+
@@ -410,22 +517,33 @@ function refer(){const l=location.origin+"/?ref="+S.u.code,c=S.c;
  '<div class="c"><b>How it works</b><p class="m" style="margin-top:6px">1. Share your link. 2. Your friend registers. 3. Your friend finishes their first harvest. Then you get '+money(c.ref)+' once.</p></div>'}
 const KN={farm:"Farm",ci:"Check-in",task:"Task",ref:"Referral",wd:"Withdraw",refund:"Refund",admin:"Admin",spin:"Spin"};
 const WS={p:'<span class="chp p">PENDING</span>',d:'<span class="chp a">PAID</span>',r:'<span class="chp x">REJECTED</span>'};
-function wallet(){const u=S.u;let x='<section class="balance"><div class="bal-top"><small>Your Balance</small></div><div class="amount">'+money(u.bal)+'</div><div class="usd">'+esc(u.name)+' · minimum withdraw '+money(S.c.minw)+'</div></section>'+
+const WM={bkash:"bKash",nagad:"Nagad",paypal:"PayPal"};
+function wallet(){const u=S.u,g=!u.email;let x='<section class="balance"><div class="bal-top"><small>Your Balance</small></div><div class="amount">'+money(u.bal)+'</div><div class="usd">'+esc(u.name)+' · minimum withdraw '+money(S.c.minw)+'</div></section>'+
  '<div class="sg">'+[["w","Withdraw"],["h","History"]].map(t=>'<a data-a="ws" data-s="'+t[0]+'" class="'+(wsub==t[0]?'on':'')+'">'+t[1]+'</a>').join("")+'</div>';
- if(wsub=="w"){x+=(S.c.wd?'<div class="c" data-f><b>Withdraw</b><p class="m">Requests are reviewed and paid manually by an admin.</p><select name="m"><option value="bkash">bKash</option><option value="nagad">Nagad</option><option value="paypal">PayPal</option></select><input name="ac" placeholder="bKash/Nagad number or PayPal email"><input name="amt" type="number" step="any" placeholder="Amount"><button class="b gd" data-a="wr">Request withdraw</button></div>':'<div class="c" style="text-align:center;padding:30px 14px"><b>Withdraw is closed</b><p class="m">Please check back later.</p></div>')+
- (S.w.length?'<div class="c"><b>Withdraw requests</b>'+S.w.map(w=>'<div class="r" style="border-top:1px solid var(--ln)"><span>'+w.m+' · '+esc(w.a)+'<br><span class="m">'+new Date(w.ts).toLocaleDateString()+'</span></span><span style="text-align:right"><b>'+money(w.amt)+'</b><br>'+WS[w.st]+'</span></div>').join("")+'</div>':'')}
+ if(wsub=="w"){
+  if(g)x+='<div class="c"><b>🔒 Login or register to withdraw</b><p class="m" style="margin-top:6px">You can use the whole app without an account. To withdraw, register: <b>your '+money(u.bal)+' balance stays with you</b>. Already have an account? Login instead (you will switch to that account).</p></div>'+authCard();
+  else{const ms=(S.c.wm||"").split(",").filter(v=>WM[v]);
+   x+=(S.c.wd&&ms.length?'<div class="c" data-f><b>Withdraw</b><p class="m">Requests are reviewed and paid manually by an admin.</p><select name="m">'+ms.map(v=>'<option value="'+v+'">'+WM[v]+'</option>').join("")+'</select><input name="ac" placeholder="Number or PayPal email"><input name="amt" type="number" step="any" placeholder="Amount"><button class="b gd" data-a="wr">Request withdraw</button></div>':'<div class="c" style="text-align:center;padding:30px 14px"><b>Withdraw is closed</b><p class="m">Please check back later.</p></div>')+
+   (S.w.length?'<div class="c"><b>Withdraw requests</b>'+S.w.map(w=>'<div class="r" style="border-top:1px solid var(--ln)"><span>'+w.m+' · '+esc(w.a)+'<br><span class="m">'+new Date(w.ts).toLocaleDateString()+'</span></span><span style="text-align:right"><b>'+money(w.amt)+'</b><br>'+WS[w.st]+'</span></div>').join("")+'</div>':'')}}
  else x+='<div class="c"><b>Wallet history</b>'+(S.h.map(h=>'<div class="r" style="border-top:1px solid var(--ln)"><span>'+(KN[h.k]||h.k)+'<br><span class="m">'+new Date(h.ts).toLocaleString()+'</span></span><b style="color:'+(h.amt<0?'var(--rd)':'var(--a)')+'">'+(h.amt>=0?'+':'')+money(h.amt)+'</b></div>').join("")||'<p class="m">Nothing yet.</p>')+'</div>';
  return x}
-function profile(){const u=S.u;const instBtn=DI?'<button class="b gd" data-a="install">📲 Install App</button>':'';
- return '<div class="c" style="text-align:center"><div class="avatar" style="width:64px;height:64px;font-size:26px;margin:0 auto 10px">'+esc((u.name||"?").charAt(0).toUpperCase())+'</div><b style="font-size:18px">'+esc(u.name)+'</b><div class="m">'+esc(u.email)+'</div></div>'+
- '<div class="stat3"><div><span>Balance</span><b>'+money(u.bal)+'</b></div><div><span>Streak</span><b>'+u.n+' d</b></div><div><span>Invited</span><b>'+S.rc.k+'</b></div></div>'+instBtn+(S.adm?'<button class="b" data-a="tab" data-t="a">🛠 Admin panel</button>':'')+'<button class="b l" data-a="out">Log out</button>'}
-const CF=[["name","Site name"],["cur","Currency symbol"],["farm_h","Farm hours"],["farm_r","Farm reward"],["ci","Check-in rewards (comma separated)"],["ref","Referral bonus"],["secs","Task timer (seconds)"],["minw","Minimum withdraw"],["wd","Withdraw open (1 = yes, 0 = no)"],["notice","Notice on home page"],["spin","Spin rewards (comma separated)"]];
-function admin(){if(!AD)return"";let x='<div class="c"><b>🛠 Admin</b><p class="m">Users: '+AD.st.n+' · Total user balance: '+money(AD.st.b)+'</p></div>';
- x+='<div class="c"><b>Withdraw requests</b>'+(AD.w.map(w=>'<div class="r" style="border-top:1px solid var(--ln)"><span>'+esc(w.email)+'<br><span class="m">'+w.m+' · '+esc(w.a)+' · '+money(w.amt)+'</span></span><span style="display:flex;gap:6px"><button class="b gd" data-a="adw" data-id="'+w.id+'" data-ok="1">Paid</button><button class="b x" data-a="adw" data-id="'+w.id+'" data-ok="">✕</button></span></div>').join("")||'<p class="m">None</p>')+'</div>';
+function profile(){const u=S.u,g=!u.email;const instBtn=DI?'<button class="b gd" data-a="install">📲 Install App</button>':'';
+ return '<div class="c" style="text-align:center"><div class="avatar" style="width:64px;height:64px;font-size:26px;margin:0 auto 10px">'+esc((u.name||"?").charAt(0).toUpperCase())+'</div><b style="font-size:18px">'+esc(u.name)+'</b><div class="m">'+(g?'Guest · not registered':esc(u.email))+'</div></div>'+
+ '<div class="stat3"><div><span>Balance</span><b>'+money(u.bal)+'</b></div><div><span>Streak</span><b>'+u.n+' d</b></div><div><span>Invited</span><b>'+S.rc.k+'</b></div></div>'+instBtn+
+ (g?'<div class="c"><b>Save your progress</b><p class="m" style="margin-top:6px">Register (free) to withdraw, and to keep your balance if you change phone or clear your browser.</p></div>'+authCard():'<div class="c" data-f><b>Change password</b><input name="old" type="password" placeholder="Current password"><input name="pass" type="password" placeholder="New password (6+ characters)"><button class="b" data-a="cpw">Change password</button></div>')+
+ (S.adm?'<button class="b" data-a="tab" data-t="a">🛠 Admin panel</button>':'')+(g?'':'<button class="b l" data-a="out">Log out</button>')}
+const CF=[["name","Site name"],["cur","Currency symbol"],["farm_h","Farm hours"],["farm_r","Farm reward"],["ci","Check-in rewards (comma separated)"],["ref","Referral bonus"],["secs","Task timer (seconds)"],["minw","Minimum withdraw"],["wd","Withdraw open (1 = yes, 0 = no)"],["wm","Withdraw methods (comma: bkash,nagad,paypal)"],["guest","Allow guest use without login (1 = yes, 0 = no)"],["notice","Notice on home page"],["spin","Spin rewards (comma separated)"]];
+function admin(){if(!AD)return"";const L='style="border-top:1px solid var(--ln)"';
+ let x='<div class="c"><b>🛠 Admin</b><p class="m">Users: '+AD.st.n+' (guests '+AD.st.g+') · Total user balance: '+money(AD.st.b)+'</p></div>';
+ if(LC)x+='<div class="c" style="border-color:var(--gd)"><b>🔑 Reset code</b><p class="m">'+esc(LC.e)+'</p><div class="big" style="text-align:center;letter-spacing:6px">'+esc(LC.c)+'</div><p class="m">Valid for 24 hours. Send this code to the user.</p></div>';
+ x+='<div class="c"><b>Password reset requests</b>'+(AD.rq.map(r=>'<div class="r" '+L+'><span>'+esc(r.email)+'<br><span class="m">'+new Date(r.req).toLocaleString()+(r.hc?' · code created':'')+'</span></span><button class="b gd" data-a="adrc" data-id="'+r.id+'">Get code</button></div>').join("")||'<p class="m">None</p>')+'</div>';
+ x+='<div class="c"><b>Withdraw requests</b>'+(AD.w.map(w=>'<div class="r" '+L+'><span>'+esc(w.email)+'<br><span class="m">'+w.m+' · '+esc(w.a)+' · '+money(w.amt)+'</span></span><span style="display:flex;gap:6px"><button class="b gd" data-a="adw" data-id="'+w.id+'" data-ok="1">Paid</button><button class="b x" data-a="adw" data-id="'+w.id+'" data-ok="">✕</button></span></div>').join("")||'<p class="m">None</p>')+'</div>';
+ x+='<div class="c"><b>Recent withdraws</b>'+(AD.wh.map(w=>'<div class="r" '+L+'><span>'+esc(w.email)+'<br><span class="m">'+w.m+' · '+esc(w.a)+' · '+money(w.amt)+'</span></span>'+WS[w.st]+'</div>').join("")||'<p class="m">None</p>')+'</div>';
  x+='<div class="c" data-f><b>Add task</b><input name="title" placeholder="Title"><input name="url" placeholder="https://link"><input name="rw" type="number" step="any" placeholder="Reward"><button class="b" data-a="adt">Add</button></div>';
- x+='<div class="c"><b>Active tasks</b>'+AD.t.map(t=>'<div class="r" style="border-top:1px solid var(--ln)"><span>'+esc(t.title)+' · '+money(t.rw)+'</span><button class="b x" data-a="adx" data-id="'+t.id+'">✕</button></div>').join("")+'</div>';
- x+='<div class="c" data-f><b>Find user</b><input name="q" value="'+esc(AQ)+'" placeholder="email or name"><button class="b" data-a="ads">Search</button></div>';
- x+=AD.us.map(z=>'<div class="c" data-f><b>'+esc(z.name)+'</b> · '+esc(z.email)+'<br><span class="m">Balance '+money(z.bal)+(z.banned?' · BLOCKED':'')+'</span><input name="amt" type="number" step="any" placeholder="+ add / - deduct"><div class="g"><button class="b" data-a="adj" data-id="'+z.id+'">Adjust</button><button class="b x" data-a="adb" data-id="'+z.id+'" data-on="'+(z.banned?'':'1')+'">'+(z.banned?'Unblock':'Block')+'</button></div></div>').join("");
+ x+=AD.t.map(t=>'<div class="c" data-f><b>Task #'+t.id+'</b><input name="title" value="'+esc(t.title)+'"><input name="url" value="'+esc(t.url)+'"><input name="rw" type="number" step="any" value="'+t.rw+'"><div class="g"><button class="b" data-a="adte" data-id="'+t.id+'">Save</button><button class="b x" data-a="adx" data-id="'+t.id+'">Remove</button></div></div>').join("");
+ x+='<div class="c" data-f><b>Find user</b><input name="q" value="'+esc(AQ)+'" placeholder="email, name or user id"><button class="b" data-a="ads">Search</button></div>';
+ x+=AD.us.map(z=>'<div class="c" data-f><b>'+esc(z.name)+'</b> · '+(z.email?esc(z.email):'Guest #'+z.id)+'<br><span class="m">ID '+z.id+' · Balance '+money(z.bal)+(z.banned?' · BLOCKED':'')+'</span><input name="amt" type="number" step="any" placeholder="+ add / - deduct"><button class="b" data-a="adj" data-id="'+z.id+'">Adjust balance</button>'+(z.email?'<input name="pass" placeholder="New password for this user"><button class="b" data-a="adpw" data-id="'+z.id+'">Set password</button>':'')+'<div class="g"><button class="b" data-a="adu" data-id="'+z.id+'">View details</button><button class="b x" data-a="adb" data-id="'+z.id+'" data-on="'+(z.banned?'':'1')+'">'+(z.banned?'Unblock':'Block')+'</button></div></div>').join("");
+ if(AU){const z=AU.z;x+='<div class="c"><b>User #'+z.id+' details</b><p class="m">'+esc(z.name)+' · '+(z.email?esc(z.email):'Guest')+'<br>Balance '+money(z.bal)+' · Streak '+z.streak+' · Tasks done '+AU.tc+' · Referred '+AU.rc+(z.refby?' · Invited by #'+z.refby:'')+'<br>Joined '+new Date(z.created).toLocaleDateString()+'</p><b>Latest activity</b>'+(AU.h.map(h=>'<div class="r" '+L+'><span>'+(KN[h.k]||h.k)+'<br><span class="m">'+new Date(h.ts).toLocaleString()+'</span></span><b>'+(h.amt>=0?'+':'')+money(h.amt)+'</b></div>').join("")||'<p class="m">None</p>')+(AU.w.length?'<b>Withdraws</b>'+AU.w.map(w=>'<div class="r" '+L+'><span>'+w.m+' · '+esc(w.a)+'</span><span>'+money(w.amt)+' '+WS[w.st]+'</span></div>').join(""):'')+'</div>'}
  x+='<div class="c" data-f><b>Settings</b>'+CF.map(f=>'<span class="m">'+f[1]+'</span><input name="'+f[0]+'" value="'+esc(S.c[f[0]])+'">').join("")+'<button class="b" data-a="adcfg">Save settings</button></div>';return x+'<button class="b l" data-a="tab" data-t="p">← Back</button>'}
 function render(){if(!S){$("app").innerHTML=auth();$("nav").innerHTML="";return}
  $("app").innerHTML=head()+({h:home,t:tasks,c:checkin,s:spinPage,r:refer,w:wallet,p:profile,a:admin})[tab]();
@@ -436,7 +554,9 @@ document.onclick=async e=>{const b=e.target.closest("[data-a]");if(!b)return;con
  if(a=="tab"){tab=d.t;if(tab=="a"&&S.adm)await adload();render();scrollTo(0,0)}
  else if(a=="ws"){wsub=d.s;render()}
  else if(a=="mode"){mode=d.m;render()}
- else if(a=="out"){TK=null;localStorage.removeItem("t");S=null;tab="h";render()}
+ else if(a=="out"){TK=null;localStorage.removeItem("t");localStorage.removeItem("rg");S=null;tab="h";boot()}
+ else if(a=="retry"){boot()}
+ else if(a=="adu"){const j=await api("adu",{id:d.id});if(j.e)toast(j.e);else{AU=j.d;render()}}
  else if(a=="cp"){try{await navigator.clipboard.writeText(d.l);toast("Copied ✓")}catch(x){toast(d.l)}}
  else if(a=="sh"){if(navigator.share)navigator.share({text:"Join and earn: "+d.l}).catch(()=>{});else{try{await navigator.clipboard.writeText(d.l);toast("Copied ✓")}catch(x){toast(d.l)}}}
  else if(a=="ts"){const w=window.open(d.url,"_blank","noopener");if(w)act("ts",{id:d.id});else toast("Popup blocked — allow popups")}
@@ -449,7 +569,13 @@ setInterval(()=>{if(!S)return;const n=Date.now()+off,c=S.c;
  if(tab=="t"&&S.tk.some(k=>k.s&&!k.d&&n-k.s<c.secs*1e3+1e3))render()},1000);
 window.addEventListener("beforeinstallprompt",e=>{e.preventDefault();DI=e;if(S&&tab==="p")render()});
 if("serviceWorker" in navigator){window.addEventListener("load",()=>{navigator.serviceWorker.register("/sw.js").catch(()=>{})})}
-if(TK)load().catch(()=>render());else render();
+async function boot(){
+ try{if(TK){await load();return}}catch(e){if(e===0)return;$("app").innerHTML='<div class="c m" style="margin-top:60px;text-align:center">Network error.<button class="b" data-a="retry">Retry</button></div>';$("nav").innerHTML="";return}
+ if(localStorage.getItem("rg")==="1"){mode="login";S=null;render();return}
+ try{const j=await api("guest",{ref:new URLSearchParams(location.search).get("ref")||""});
+  if(j.t){TK=j.t;localStorage.setItem("t",TK);localStorage.setItem("rg","0");mode="reg";await load();return}}catch(e){}
+ mode="login";S=null;render()}
+boot();
 </script></body></html>`;
 
 // =====================================================================
